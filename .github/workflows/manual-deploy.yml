@@ -15,6 +15,8 @@ jobs:
   deploy:
     runs-on: ubuntu-latest
     environment: ${{ inputs.environment }}
+    env:
+      deploy_env: ${{ inputs.environment }}
     permissions:
       contents: read
     steps:
@@ -23,14 +25,25 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Check deployment inputs before preparing credentials
+        env:
+          TARGET: ${{ inputs.environment }}
+        run: |
+          case "$TARGET" in canary|production) ;; *) exit 1 ;; esac
+          bash scripts/validate-qdrant-config.sh
+
       - name: Configure SSH key
+        env:
+          DEPLOY_KEY: ${{ secrets.DEPLOY_SSH_PRIVATE_KEY }}
         shell: bash
         run: |
           set -euo pipefail
+          umask 077
+          : "${DEPLOY_KEY:?}"
           mkdir -p "${HOME}/.ssh"
           chmod 700 "${HOME}/.ssh"
-          printf '%s\n' "${{ secrets.DEPLOY_SSH_PRIVATE_KEY }}" > "${HOME}/.ssh/id_ed25519"
-          chmod 600 "${HOME}/.ssh/id_ed25519"
+          printf '%s\n' "$DEPLOY_KEY" > "${RUNNER_TEMP}/qdrant-deploy-key"
+          chmod 600 "${RUNNER_TEMP}/qdrant-deploy-key"
 
       - name: Prepare deployment bundle
         shell: bash
@@ -45,7 +58,7 @@ jobs:
           : "${DEPLOY_OPSBRAIN_QDRANT_NETWORK:?set DEPLOY_OPSBRAIN_QDRANT_NETWORK environment secret}"
           : "${DEPLOY_CODEGRAPH_QDRANT_API_KEY:?set DEPLOY_CODEGRAPH_QDRANT_API_KEY environment secret}"
           : "${DEPLOY_OPSBRAIN_QDRANT_API_KEY:?set DEPLOY_OPSBRAIN_QDRANT_API_KEY environment secret}"
-          deploy_env="${{ inputs.environment }}"
+          umask 077
           bundle_root="${RUNNER_TEMP}/bundle"
           mkdir -p "${bundle_root}/envs/${deploy_env}" "${bundle_root}/secrets"
           cp compose.yml "${bundle_root}/compose.yml"
@@ -79,15 +92,15 @@ jobs:
           fi
           bundle_root="${RUNNER_TEMP}/bundle"
           remote_port=${REMOTE_PORT:-22}
-          ssh_opts=(-o StrictHostKeyChecking=accept-new -p "${remote_port}")
-          scp_opts=(-o StrictHostKeyChecking=accept-new -P "${remote_port}")
+          ssh_opts=(-i "${RUNNER_TEMP}/qdrant-deploy-key" -o StrictHostKeyChecking=accept-new -p "${remote_port}")
+          scp_opts=(-i "${RUNNER_TEMP}/qdrant-deploy-key" -o StrictHostKeyChecking=accept-new -P "${remote_port}")
           remote_target="${REMOTE_USER}@${REMOTE_HOST}"
           remote_config_dir="${REMOTE_CONFIG_DIR:-/etc/makepad/qdrant}"
 
-          ssh "${ssh_opts[@]}" "${remote_target}" mkdir -p "${REMOTE_DIR}/envs/${{ inputs.environment }}"
+          ssh "${ssh_opts[@]}" "${remote_target}" mkdir -p "${REMOTE_DIR}/envs/${deploy_env}"
           scp "${scp_opts[@]}" "${bundle_root}/compose.yml" "${remote_target}:${REMOTE_DIR}/compose.yml"
-          scp "${scp_opts[@]}" "${bundle_root}/envs/${{ inputs.environment }}/.env.qdrant" "${remote_target}:${REMOTE_DIR}/envs/${{ inputs.environment }}/.env.qdrant"
-          scp "${scp_opts[@]}" "${bundle_root}/envs/${{ inputs.environment }}/.env.deploy" "${remote_target}:${REMOTE_DIR}/envs/${{ inputs.environment }}/.env.deploy"
+          scp "${scp_opts[@]}" "${bundle_root}/envs/${deploy_env}/.env.qdrant" "${remote_target}:${REMOTE_DIR}/envs/${deploy_env}/.env.qdrant"
+          scp "${scp_opts[@]}" "${bundle_root}/envs/${deploy_env}/.env.deploy" "${remote_target}:${REMOTE_DIR}/envs/${deploy_env}/.env.deploy"
 
           ssh "${ssh_opts[@]}" "${remote_target}" bash -se -- "${remote_config_dir}" <<'EOF'
           set -euo pipefail
@@ -109,7 +122,7 @@ jobs:
           sudo install -m 600 -o root -g root "${remote_tmp}/opsbrain.env" "${remote_config_dir}/opsbrain.env"
           EOF
 
-          ssh "${ssh_opts[@]}" "${remote_target}" bash -se -- "${REMOTE_DIR}" "${{ inputs.environment }}" <<'EOF'
+          ssh "${ssh_opts[@]}" "${remote_target}" bash -se -- "${REMOTE_DIR}" "${deploy_env}" <<'EOF'
           set -euo pipefail
           remote_dir=$1
           deploy_env=$2
@@ -171,3 +184,10 @@ jobs:
             -f "${remote_dir}/compose.yml" \
             up -d
           EOF
+
+      - name: Remove temporary deployment files
+        if: always()
+        shell: bash
+        run: |
+          rm -f -- "${RUNNER_TEMP:?}/qdrant-deploy-key"
+          rm -rf -- "${RUNNER_TEMP:?}/bundle"
